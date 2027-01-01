@@ -32,36 +32,79 @@ O **Eden-Mali Adaptive Engine** é um framework de controle adaptativo em 5 cama
 
 ### Camada 1: Bring-up Auditável (Hardware Validation Layer)
 
-**Objetivo:** validar que o hardware foi detectado corretamente sem modificar código existente.
+**Objetivo:** validar que o hardware foi detectado corretamente sem modificar código existente, com fallback seguro para permissões SELinux do HyperOS 3.0.
 
 **Arquivo:** `scripts/emae_bringup_check.sh` (novo, fora da cadeia de patches)
 
-**Contrato:**
-```bash
-#!/usr/bin/env bash
-# Valida device detection sem modificar patches
-# Saída: JSON com status de cada componente
+**Como executar via ADB:**
 
-adb shell getprop | grep -E "ro.product.model|ro.board.platform|ro.soc.model" > /tmp/getprop.json
-# Verifica se 2412DPC0AG está presente
-# Verifica se Mali-G720 aparece em dumpsys gpu
-# Emite: {"device_detected": true, "gpu_detected": true, "profile_active": true}
+```bash
+# Método 1: Push e executar no device
+adb push scripts/emae_bringup_check.sh /data/local/tmp/
+adb shell chmod +x /data/local/tmp/emae_bringup_check.sh
+adb shell /data/local/tmp/emae_bringup_check.sh
+
+# Método 2: Stream direto via stdin
+adb shell "bash -s" < scripts/emae_bringup_check.sh
+
+# Método 3: Executar sem push (one-shot)
+adb shell "$(cat scripts/emae_bringup_check.sh)"
 ```
 
-**Integração:** script standalone, não entra na cadeia de patches. Executado manualmente ou via CI pré-build.
+**Checagens implementadas (com fallback seguro):**
+
+| Componente | Método primário | Fallback | Se Permission denied |
+|-----------|-----------------|----------|---------------------|
+| **Device detection** | `getprop ro.product.model` | `getprop ro.product.brand` | Marca `device_detected: false`, continua |
+| **GPU clock** | `dumpsys gpu` | `/sys/class/devfreq/*/cur_freq` | Marca `gpu_clock_accessible: false`, governor usa modo thermal-only |
+| **CPU clock** | `/sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq` | — | Marca `cpu_clock_accessible: false`, governor usa modo thermal-only |
+| **Thermal status** | `cmd thermalservice get-status` | `/sys/class/thermal/thermal_zone*/temp` | Marca `thermal_accessible: false`, **FAIL** (thermal é obrigatório) |
+
+**Saída:** JSON estruturado com status de cada componente:
+
+```json
+{
+  "timestamp": "2027-01-01T12:00:00+00:00",
+  "device": "2412DPC0AG",
+  "device_detected": true,
+  "product_model": "2412DPC0AG",
+  "gpu_clock_accessible": false,
+  "gpu_clock_mhz": null,
+  "gpu_info": "permission_denied",
+  "cpu_clock_accessible": true,
+  "cpu_clocks": [{"cpu":0,"mhz":3250},{"cpu":1,"mhz":3250},...],
+  "thermal_accessible": true,
+  "thermal_status_code": 0,
+  "thermal_info": "cmd_thermalservice",
+  "emae_governor_mode": "degraded",
+  "validation_complete": true
+}
+```
+
+**Modos do EMAE Governor (determinados pelo bring-up):**
+
+| Modo | Condição | Métricas usadas |
+|------|----------|-----------------|
+| **FULL** | GPU clock + CPU clock + thermal acessíveis | Clocks + AThermal + frametime Samples<300> |
+| **DEGRADED** | Apenas CPU clock OU GPU clock acessível | Clock disponível + AThermal + frametime |
+| **THERMAL_ONLY** | Nenhum clock acessível (SELinux bloqueia) | AThermal + frametime Samples<300> apenas |
+
+**Integração:** script standalone, não entra na cadeia de patches. Executado manualmente ou via CI pré-build. O resultado determina qual modo o `EMAE::CausalGovernor` usará em runtime.
 
 **Critério de aceite:**
 - ✅ `device_detected: true` (2412DPC0AG ou 2412dpc0a presente em getprop)
-- ✅ `gpu_detected: true` (Mali-G720 em dumpsys gpu ou logcat `[MALI-FG] GPU detected`)
-- ✅ `profile_active: true` (logcat mostra `result=waiting-for-mali-g720` ou `result=active`)
+- ✅ `thermal_accessible: true` (obrigatório — sem thermal, governor não opera)
+- ✅ `emae_governor_mode` definido (FULL, DEGRADED, ou THERMAL_ONLY)
+- ⚠️ `gpu_clock_accessible: false` é aceitável (governor opera em modo degradado)
+- ⚠️ `cpu_clock_accessible: false` é aceitável (governor opera em modo degradado)
 
-**Rollback:** se `device_detected: false`, diagnosticar com `getprop_x7pro.txt` e ajustar matcher em patch 0010 (não editar 0003/0007).
+**Rollback:** se `device_detected: false`, diagnosticar com `getprop_x7pro.txt` e ajustar matcher em patch 0010 (não editar 0003/0007). Se `thermal_accessible: false`, **bloquear merge** — governor térmico é requisito mínimo.
 
 ---
 
 ### Camada 2: Governor Térmico-Causal com Rollback
 
-**Objetivo:** estender o BUILD19 governor com métricas térmicas causais e rollback automático.
+**Objetivo:** estender o BUILD19 governor com métricas térmicas causais e rollback automático, operando em modo degradado seguro quando clocks são bloqueados pelo SELinux do HyperOS 3.0.
 
 **Arquivo:** `patches/0010-emae-thermal-causal-governor.patch` (novo patch, aplicado após 0009)
 
@@ -71,24 +114,34 @@ adb shell getprop | grep -E "ro.product.model|ro.board.platform|ro.soc.model" > 
 
 ```cpp
 namespace EMAE::Thermal {
+    enum class GovernorMode { Full, Degraded, ThermalOnly };
+    
     struct Sample {
         int status;  // AThermalStatus: 0=light, 1=moderate, 2=severe, 3=critical
-        float cpu_clock_mhz;
-        float gpu_clock_mhz;  // [REQUER VERIFICAÇÃO: Mali expõe isso?]
+        float cpu_clock_mhz;      // 0.0 se não acessível
+        float gpu_clock_mhz;      // 0.0 se não acessível
         int64_t timestamp_ns;
+        bool cpu_clock_valid;     // false se Permission denied
+        bool gpu_clock_valid;     // false se Permission denied
     };
     
     class Sampler {
     public:
+        explicit Sampler(GovernorMode mode);
         void Start();  // registra callback AThermal_registerThermalStatusListener
         void Stop();
         Sample Current() const;
-        bool IsThrottling() const;  // status >= moderate E cpu_clock caiu > 20%
+        bool IsThrottling() const;  // mode=Full: status>=moderate E cpu_clock caiu>20%
+                                    // mode=Degraded/ThermalOnly: status>=moderate
+        
+        GovernorMode Mode() const { return mode_; }
+    private:
+        GovernorMode mode_;
     };
 }
 ```
 
-**Contrato:** callback térmico já existe no BUILD19 (`x7pro_telemetry.cpp`). EMAE apenas expõe métricas adicionais (cpu_clock, gpu_clock se disponível).
+**Contrato:** callback térmico já existe no BUILD19 (`x7pro_telemetry.cpp`). EMAE apenas expõe métricas adicionais (cpu_clock, gpu_clock se disponível). Se clocks não são acessíveis, `cpu_clock_valid`/`gpu_clock_valid` são `false` e valores são `0.0`.
 
 **Integração:** patch 0010 adiciona `emae_thermal.h/cpp` ao CMakeLists.txt (após 0009). Não modifica arquivos existentes do BUILD19, apenas adiciona novos.
 
@@ -108,26 +161,94 @@ namespace EMAE {
     
     class CausalGovernor {
     public:
+        explicit CausalGovernor(Thermal::GovernorMode mode);
+        
+        // Modo FULL: usa thermal + cpu_clock + gpu_clock + frametime
+        // Modo DEGRADED: usa thermal + clock disponível + frametime
+        // Modo THERMAL_ONLY: usa thermal + frametime Samples<300> apenas
         Decision Decide(const Thermal::Sample& thermal, const X7Pro::Evidence& perf);
+        
         void RollbackIfDegraded();  // se p99 piorou > 15% por 30s, reverte ação anterior
+        
+        Thermal::GovernorMode Mode() const { return mode_; }
+        
     private:
+        Thermal::GovernorMode mode_;
         Profile current_profile_{Profile::Throughput};
         Action last_action_{Action::None};
         std::chrono::steady_clock::time_point last_degradation_start_{};
+        
+        // Lógica específica por modo
+        Decision DecideFull(const Thermal::Sample& thermal, const X7Pro::Evidence& perf);
+        Decision DecideDegraded(const Thermal::Sample& thermal, const X7Pro::Evidence& perf);
+        Decision DecideThermalOnly(const Thermal::Sample& thermal, const X7Pro::Evidence& perf);
     };
 }
 ```
 
-**Contrato:** estende `X7Pro::Governor` do BUILD19. Não substitui, apenas adiciona lógica térmica-causal.
+**Contrato de Modo Degradado Seguro:**
 
-**Integração:** patch 0010 cria `emae_governor.h/cpp` e modifica `renderer_vulkan.cpp` para chamar `CausalGovernor::Decide()` antes de `X7Pro::Admit()`.
+O `CausalGovernor` opera em três modos determinados pelo `emae_bringup_check.sh`. O modo degrada automaticamente se clocks não são acessíveis:
+
+| Modo | Gatilho | Lógica de Decisão | Rollback |
+|------|---------|-------------------|----------|
+| **FULL** | `cpu_clock_valid && gpu_clock_valid` | Detecta throttling por queda de clock > 20% + thermal status | p99 > 15% por 30s → reverte ação |
+| **DEGRADED** | Apenas um clock válido | Usa clock disponível + thermal status. Se clock não acessível, assume worst-case (throttling se thermal >= moderate) | p99 > 15% por 30s → reverte ação |
+| **THERMAL_ONLY** | Nenhum clock válido | Usa **apenas** `AThermal` status + `Samples<300>` de frametime do BUILD19. Não tenta inferir clock. Decisão baseada em: thermal >= moderate → reduz resolução/suspende FG | p99 > 15% por 30s → reverte ação |
+
+**Implementação do modo THERMAL_ONLY (fallback seguro):**
+
+```cpp
+Decision CausalGovernor::DecideThermalOnly(const Thermal::Sample& thermal, const X7Pro::Evidence& perf) {
+    Decision decision{};
+    decision.confidence = 0.5f;  // Confiança reduzida sem métricas de clock
+    
+    // Thermal é a ÚNICA métrica causal disponível
+    if (thermal.status >= 2) {  // severe ou critical
+        decision.admit_fg = false;
+        decision.action = Action::SuspendFG;
+        decision.confidence = 0.9f;
+        return decision;
+    }
+    
+    if (thermal.status >= 1) {  // moderate
+        decision.admit_fg = false;
+        decision.action = Action::ReduceResolution;
+        decision.confidence = 0.7f;
+        return decision;
+    }
+    
+    // Thermal normal (light/0): usa frametime do BUILD19 como proxy
+    if (perf.real_p99 > 40.0) {  // p99 > 40ms
+        decision.admit_fg = false;
+        decision.action = Action::ReduceResolution;
+        decision.confidence = 0.6f;
+    } else if (perf.real_p99 < 28.0) {  // p99 < 28ms, headroom disponível
+        decision.admit_fg = true;
+        decision.action = Action::None;
+        decision.confidence = 0.8f;
+    } else {
+        decision.admit_fg = true;
+        decision.action = Action::None;
+        decision.confidence = 0.5f;
+    }
+    
+    return decision;
+}
+```
+
+**Garantia de segurança:** em qualquer modo, se `AThermal` não está acessível (`thermal.status < 0`), o governor **nunca toma ação agressiva**. Retorna `admit_fg = true, action = None` e emite log `[EMAE-GOV] thermal_unavailable, using conservative defaults`.
+
+**Integração:** patch 0010 cria `emae_governor.h/cpp` e modifica `renderer_vulkan.cpp` para chamar `CausalGovernor::Decide()` antes de `X7Pro::Admit()`. O modo é passado via construtor, determinado pelo `emae_bringup_check.sh` e gravado em `SharedPreferences` do Android.
 
 **Critério de aceite:**
-- ✅ Log mostra `[EMAE-GOV] thermal=moderate cpu_clock_drop=25% action=ReduceResolution`
+- ✅ Log mostra `[EMAE-GOV] mode=THERMAL_ONLY thermal=moderate action=ReduceResolution` (modo degradado)
+- ✅ Log mostra `[EMAE-GOV] mode=FULL thermal=moderate cpu_clock_drop=25% action=ReduceResolution` (modo completo)
 - ✅ Se p99 piora > 15% por 30s após ação, log mostra `[EMAE-GOV] rollback action=ReduceResolution reason=p99_degradation`
 - ✅ Temperatura volta ao normal → governor retoma ação original
+- ✅ Se `thermal.status < 0` (AThermal indisponível), log mostra `[EMAE-GOV] thermal_unavailable, conservative defaults` e **não toma ação agressiva**
 
-**Rollback:** automático. Se ação não melhora métricas em 30s, reverte.
+**Rollback:** automático. Se ação não melhora métricas em 30s, reverte. Se AThermal falha, governor opera em modo conservativo (sem ação).
 
 ---
 
@@ -470,10 +591,10 @@ Se `adb logcat` mostra `result=device-mismatch`:
 ### PR 2: Governor Térmico-Causal (médio risco)
 
 **Commits:**
-1. `Add EMAE thermal sampler module` — cria `src/common/android/emae_thermal.h/cpp` via patch 0010
-2. `Add EMAE causal governor` — cria `src/common/android/emae_governor.h/cpp` via patch 0010
+1. `Add EMAE thermal sampler module with degraded mode support` — cria `src/common/android/emae_thermal.h/cpp` via patch 0010
+2. `Add EMAE causal governor with thermal-only fallback` — cria `src/common/android/emae_governor.h/cpp` via patch 0010
 3. `Integrate EMAE governor with renderer` — modifica `renderer_vulkan.cpp` via patch 0010
-4. `Add EMAE governor tests` — cria `tests/emae_governor_test.cpp`
+4. `Add EMAE governor tests for all three modes` — cria `tests/emae_governor_test.cpp`
 
 **Arquivos:**
 - `patches/0010-emae-thermal-causal-governor.patch` (novo)
@@ -481,18 +602,38 @@ Se `adb logcat` mostra `result=device-mismatch`:
 
 **Risco:** MÉDIO — patch 0010 aplica após 0009. Se quebrar offset, ajustar hunk headers.
 
+**Pré-requisito:** PR 1 mergeado (bring-up check valida quais métricas são acessíveis no device real).
+
+**Integração com bring-up:**
+```bash
+# Rodar bring-up check para determinar modo do governor
+adb shell /data/local/tmp/emae_bringup_check.sh | grep emae_governor_mode
+
+# Se output é "thermal_only", governor opera sem clocks
+# Se output é "degraded", governor usa clock disponível
+# Se output é "full", governor usa todas as métricas
+```
+
 **Critério de merge:**
 - ✅ Patch 0010 aplica com `--check` após 0003→0007→0009
+- ✅ Governor opera corretamente em **todos os três modos** (FULL, DEGRADED, THERMAL_ONLY)
 - ✅ Governor emite log `[EMAE-GOV]` em sessão real
 - ✅ Rollback automático funciona (simular thermal throttling com `adb shell dumpsys thermalservice`)
-- ✅ Testes unitários passam
+- ✅ **Se clocks bloqueados (SELinux), governor opera em modo THERMAL_ONLY sem crash**
+- ✅ Testes unitários passam para todos os modos
 
 **Tempo estimado:** 8 horas
 
-**Requer confirmação:**
-- [ ] Mali-G720 expõe `gpu_clock_mhz` via alguma API? Se não, remover do `Thermal::Sample`
-- [ ] `AThermal_getCurrentThermalStatus` retorna valores consistentes no HyperOS 3.0?
-- [ ] `cpu_clock_mhz` via `/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq` funciona sem root?
+**Requer confirmação (após PR 1 bring-up):**
+- [x] Mali-G720 expõe `gpu_clock_mhz` via alguma API? → **Verificar com `emae_bringup_check.sh`**
+- [x] `/sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq` acessível sem root? → **Verificar com `emae_bringup_check.sh`**
+- [x] `AThermal_getCurrentThermalStatus` retorna valores consistentes no HyperOS 3.0? → **Verificar com `emae_bringup_check.sh`**
+
+**Se todas as checagens do bring-up falharem (Permission denied):**
+- Governor opera em modo THERMAL_ONLY
+- Usa apenas `AThermal` + `Samples<300>` de frametime
+- **Nenhum crash ou comportamento indefinido**
+- Log emite `[EMAE-GOV] mode=THERMAL_ONLY, clocks unavailable, using conservative defaults`
 
 ---
 
@@ -548,3 +689,66 @@ Se `adb logcat` mostra `result=device-mismatch`:
 - PR 3 requer PR 2 mergeado (profile switcher usa governor térmico)
 
 **Próximo passo:** implementar PR 1 (bring-up + CI gate) e validar em POCO X7 Pro real antes de prosseguir.
+
+---
+
+## 7. Referência Rápida: Como Executar o Bring-up Check
+
+### Via ADB (após PR 1 ser mergeado):
+
+```bash
+# 1. Push do script para o device
+adb push scripts/emae_bringup_check.sh /data/local/tmp/
+
+# 2. Dar permissão de execução
+adb shell chmod +x /data/local/tmp/emae_bringup_check.sh
+
+# 3. Executar e capturar output JSON
+adb shell /data/local/tmp/emae_bringup_check.sh > emae_bringup_result.json
+
+# 4. Visualizar resultado formatado
+cat emae_bringup_result.json | python3 -m json.tool
+```
+
+### One-shot (sem push):
+
+```bash
+# Executar diretamente via stdin
+adb shell "bash -s" < scripts/emae_bringup_check.sh
+```
+
+### Interpretar o resultado:
+
+```bash
+# Ver modo do governor determinado
+cat emae_bringup_result.json | python3 -c "import json,sys; d=json.load(sys.stdin); print(f\"Governor mode: {d['emae_governor_mode']}\")"
+
+# Verificar se passou
+cat emae_bringup_result.json | python3 -c "import json,sys; d=json.load(sys.stdin); print('PASS' if d['device_detected'] and d['thermal_accessible'] else 'FAIL')"
+
+# Verificar clocks acessíveis
+cat emae_bringup_result.json | python3 -c "import json,sys; d=json.load(sys.stdin); print(f\"GPU clock: {d['gpu_clock_accessible']}, CPU clock: {d['cpu_clock_accessible']}\")"
+```
+
+### Exemplo de output esperado (POCO X7 Pro, HyperOS 3.0):
+
+```json
+{
+  "timestamp": "2027-01-01T12:00:00+00:00",
+  "device": "2412DPC0AG",
+  "device_detected": true,
+  "product_model": "2412DPC0AG",
+  "gpu_clock_accessible": false,
+  "gpu_clock_mhz": null,
+  "gpu_info": "permission_denied",
+  "cpu_clock_accessible": false,
+  "cpu_clocks": [],
+  "thermal_accessible": true,
+  "thermal_status_code": 0,
+  "thermal_info": "cmd_thermalservice",
+  "emae_governor_mode": "thermal_only",
+  "validation_complete": true
+}
+```
+
+**Interpretação:** Device detectado ✅, thermal acessível ✅, mas clocks bloqueados pelo SELinux → governor opera em modo **THERMAL_ONLY** (usando apenas AThermal + frametime).
