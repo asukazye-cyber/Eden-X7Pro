@@ -1,0 +1,119 @@
+name: Build Eden Mali X7 Pro with EMAE
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    name: Native Mali-G720 compute build with EMAE
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Check out the build definition
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android build components
+        shell: bash
+        run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "cmake;3.22.1" \
+            "ndk;27.2.12479018"
+          set +o pipefail
+          yes | sdkmanager --licenses >/dev/null
+          set -o pipefail
+
+      - name: Install native build prerequisites
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ccache clang glslang-tools lld ninja-build pkg-config
+
+      - name: Fetch the reviewed Eden source revision
+        shell: bash
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/eden-emulator/mirror.git eden
+          git -C eden fetch --depth 1 origin 5d150cac5c6624fa6a0e94266846b75d91a6a5d0
+          git -C eden checkout --detach FETCH_HEAD
+          git -C eden submodule update --init --recursive --depth 1
+
+      - name: Apply the X7 Pro native renderer (patches 0003-0009)
+        shell: bash
+        run: bash scripts/apply_x7pro_native.sh "$GITHUB_WORKSPACE/eden"
+
+      - name: Apply BUILD19 telemetry files
+        shell: bash
+        run: |
+          # Extract BUILD19 telemetry files from patch 0009
+          awk '/^\+\+\+ b\/src\/common\/android\/x7pro_governor\.h/,/^diff --git/' patches/0009-build19-fg-scheduling-telemetry.patch | grep "^+" | sed 's/^+//' | tail -n +2 > eden/src/common/android/x7pro_governor.h
+          awk '/^\+\+\+ b\/src\/common\/android\/x7pro_telemetry\.h/,/^diff --git/' patches/0009-build19-fg-scheduling-telemetry.patch | grep "^+" | sed 's/^+//' | tail -n +2 > eden/src/common/android/x7pro_telemetry.h
+          awk '/^\+\+\+ b\/src\/common\/android\/x7pro_telemetry\.cpp/,/^diff --git/' patches/0009-build19-fg-scheduling-telemetry.patch | grep "^+" | sed 's/^+//' | tail -n +2 > eden/src/common/android/x7pro_telemetry.cpp
+          
+          # Add to CMakeLists.txt
+          sed -i '/poco_x7pro_profile.h/a\        android/x7pro_governor.h\n        android/x7pro_telemetry.h\n        android/x7pro_telemetry.cpp' eden/src/common/CMakeLists.txt
+          
+          # Verify files are in place
+          test -s eden/src/common/android/x7pro_governor.h
+          test -s eden/src/common/android/x7pro_telemetry.h
+          test -s eden/src/common/android/x7pro_telemetry.cpp
+          echo "✓ BUILD19 telemetry files applied"
+
+      - name: Apply EMAE modules (PR2 + PR3)
+        shell: bash
+        run: |
+          # Copy EMAE source files to Eden checkout
+          cp src/emae/emae_thermal.h eden/src/common/android/
+          cp src/emae/emae_thermal.cpp eden/src/common/android/
+          cp src/emae/emae_governor.h eden/src/common/android/
+          cp src/emae/emae_governor.cpp eden/src/common/android/
+          cp src/emae/emae_profile_switcher.h eden/src/common/android/
+          cp src/emae/emae_profile_switcher.cpp eden/src/common/android/
+          
+          # Add to CMakeLists.txt
+          sed -i '/x7pro_telemetry.cpp/a\        android/emae_thermal.h\n        android/emae_thermal.cpp\n        android/emae_governor.h\n        android/emae_governor.cpp\n        android/emae_profile_switcher.h\n        android/emae_profile_switcher.cpp' eden/src/common/CMakeLists.txt
+          
+          # Verify files are in place
+          test -s eden/src/common/android/emae_thermal.h
+          test -s eden/src/common/android/emae_governor.h
+          test -s eden/src/common/android/emae_profile_switcher.h
+          echo "✓ EMAE modules applied"
+
+      - name: Build independent Mali X7 Pro APK
+        shell: bash
+        env:
+          ANDROID_SDK_ROOT: ${{ env.ANDROID_HOME }}
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+          CCACHE: 'true'
+        run: bash scripts/build_x7pro_native.sh "$GITHUB_WORKSPACE/eden"
+
+      - name: Verify package and native payload
+        shell: bash
+        run: |
+          mkdir -p dist
+          apk="$(find eden/artifacts -maxdepth 1 -type f -name '*.apk' -print -quit)"
+          test -n "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk" | grep -F "package: name='org.eden.mali.x7pro'"
+          unzip -l "$apk" | grep -F 'lib/arm64-v8a/libyuzu-android.so'
+          ! unzip -l "$apk" | grep -Fqi 'lossless.dll'
+          cp "$apk" dist/Eden-Mali-X7Pro-EMAE.apk
+
+      - name: Upload installable APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Eden-Mali-X7Pro-EMAE-${{ github.run_number }}
+          path: dist/Eden-Mali-X7Pro-EMAE.apk
+          if-no-files-found: error
+          retention-days: 90
