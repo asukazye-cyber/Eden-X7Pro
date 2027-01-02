@@ -14,7 +14,7 @@ ProfileSwitcher::ProfileSwitcher() {
     LOG_INFO(Common, "[EMAE-PROFILE] initialized profile=Throughput");
 }
 
-void ProfileSwitcher::Update(const X7Pro::Evidence& perf) {
+void ProfileSwitcher::Update(const Common::Android::X7Pro::Evidence& perf) {
     const auto now = std::chrono::steady_clock::now();
 
     // Track transitions per minute for anti-oscillation

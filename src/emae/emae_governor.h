@@ -49,11 +49,11 @@ public:
     /// Main decision function. Called once per real frame from Composite().
     /// thermal: current thermal/clock sample from EMAE::Thermal::Sampler
     /// perf:    BUILD19 performance evidence (p99, fps, etc.)
-    Decision Decide(const Thermal::Sample& thermal, const X7Pro::Evidence& perf);
+    Decision Decide(const Thermal::Sample& thermal, const Common::Android::X7Pro::Evidence& perf);
 
     /// Check if the last action should be rolled back.
     /// Called once per frame after Decide().
-    void RollbackIfDegraded(const X7Pro::Evidence& perf);
+    void RollbackIfDegraded(const Common::Android::X7Pro::Evidence& perf);
 
     Thermal::GovernorMode Mode() const { return mode_; }
     Profile CurrentProfile() const { return current_profile_; }
@@ -63,9 +63,9 @@ public:
     std::string Diagnostics() const;
 
 private:
-    Decision DecideFull(const Thermal::Sample& thermal, const X7Pro::Evidence& perf);
-    Decision DecideDegraded(const Thermal::Sample& thermal, const X7Pro::Evidence& perf);
-    Decision DecideThermalOnly(const Thermal::Sample& thermal, const X7Pro::Evidence& perf);
+    Decision DecideFull(const Thermal::Sample& thermal, const Common::Android::X7Pro::Evidence& perf);
+    Decision DecideDegraded(const Thermal::Sample& thermal, const Common::Android::X7Pro::Evidence& perf);
+    Decision DecideThermalOnly(const Thermal::Sample& thermal, const Common::Android::X7Pro::Evidence& perf);
     Decision ConservativeDefault();
 
     Thermal::GovernorMode mode_;

@@ -37,7 +37,7 @@ CausalGovernor::CausalGovernor(Thermal::GovernorMode mode) : mode_(mode) {
              mode == Thermal::GovernorMode::Degraded ? "DEGRADED" : "THERMAL_ONLY");
 }
 
-Decision CausalGovernor::Decide(const Thermal::Sample& thermal, const X7Pro::Evidence& perf) {
+Decision CausalGovernor::Decide(const Thermal::Sample& thermal, const Common::Android::X7Pro::Evidence& perf) {
     Decision decision;
     decision.mode = mode_;
     decision.target_profile = current_profile_;
@@ -78,7 +78,7 @@ Decision CausalGovernor::Decide(const Thermal::Sample& thermal, const X7Pro::Evi
     return decision;
 }
 
-Decision CausalGovernor::DecideFull(const Thermal::Sample& thermal, const X7Pro::Evidence& perf) {
+Decision CausalGovernor::DecideFull(const Thermal::Sample& thermal, const Common::Android::X7Pro::Evidence& perf) {
     Decision d;
     d.mode = mode_;
     d.target_profile = current_profile_;
@@ -131,7 +131,7 @@ Decision CausalGovernor::DecideFull(const Thermal::Sample& thermal, const X7Pro:
     return d;
 }
 
-Decision CausalGovernor::DecideDegraded(const Thermal::Sample& thermal, const X7Pro::Evidence& perf) {
+Decision CausalGovernor::DecideDegraded(const Thermal::Sample& thermal, const Common::Android::X7Pro::Evidence& perf) {
     Decision d;
     d.mode = mode_;
     d.target_profile = current_profile_;
@@ -180,7 +180,7 @@ Decision CausalGovernor::DecideDegraded(const Thermal::Sample& thermal, const X7
     return d;
 }
 
-Decision CausalGovernor::DecideThermalOnly(const Thermal::Sample& thermal, const X7Pro::Evidence& perf) {
+Decision CausalGovernor::DecideThermalOnly(const Thermal::Sample& thermal, const Common::Android::X7Pro::Evidence& perf) {
     Decision d;
     d.mode = mode_;
     d.target_profile = current_profile_;
@@ -230,7 +230,7 @@ Decision CausalGovernor::ConservativeDefault() {
     return d;
 }
 
-void CausalGovernor::RollbackIfDegraded(const X7Pro::Evidence& perf) {
+void CausalGovernor::RollbackIfDegraded(const Common::Android::X7Pro::Evidence& perf) {
     if (last_action_ == Action::None) return;
     if (waiting_for_baseline_) {
         // Wait for 30 samples after action before evaluating
