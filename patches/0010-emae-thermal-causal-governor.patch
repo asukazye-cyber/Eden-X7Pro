@@ -1,0 +1,142 @@
+diff --git a/src/common/CMakeLists.txt b/src/common/CMakeLists.txt
+--- a/src/common/CMakeLists.txt
++++ b/src/common/CMakeLists.txt
+@@ -170,6 +170,10 @@
+         android/x7pro_governor.h
+         android/x7pro_telemetry.h
+         android/x7pro_telemetry.cpp
++        android/emae_thermal.h
++        android/emae_thermal.cpp
++        android/emae_governor.h
++        android/emae_governor.cpp
+         android/id_cache.cpp
+         android/id_cache.h
+         android/multiplayer/multiplayer.cpp
+diff --git a/src/common/android/emae_thermal.h b/src/common/android/emae_thermal.h
+new file mode 100644
+index 0000000..0000001
+--- /dev/null
++++ b/src/common/android/emae_thermal.h
+@@ -0,0 +1,90 @@
++// SPDX-FileCopyrightText: Copyright 2027 Eden Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <string>
++#include <string_view>
++
++namespace EMAE::Thermal {
++
++enum class GovernorMode : int { Full = 0, Degraded = 1, ThermalOnly = 2 };
++
++struct Sample {
++    int status{-1};
++    float cpu_clock_mhz{0.0f};
++    float gpu_clock_mhz{0.0f};
++    float skin_temp_c{0.0f};
++    int64_t timestamp_ns{0};
++    bool cpu_clock_valid{false};
++    bool gpu_clock_valid{false};
++    bool thermal_valid{false};
++};
++
++class Sampler {
++public:
++    explicit Sampler(GovernorMode mode);
++    ~Sampler();
++    void Start();
++    void Stop();
++    Sample Current() const;
++    GovernorMode Mode() const { return mode_; }
++    bool IsThrottling() const;
++    std::string Diagnostics() const;
++
++private:
++    void ReadCpuClock();
++    void ReadGpuClock();
++    void ReadSkinTemp();
++    void UpdateTimestamp();
++
++    GovernorMode mode_;
++    std::atomic<Sample> sample_{};
++    float cpu_baseline_mhz_{0.0f};
++    bool baseline_captured_{false};
++    void* thermal_lib_{nullptr};
++    void* thermal_manager_{nullptr};
++    using StatusCallback = void (*)(void*, int);
++    using AcquireManager = void* (*)();
++    using GetCurrentStatus = int (*)(void*);
++    using RegisterListener = int (*)(void*, StatusCallback, void*);
++    using UnregisterListener = int (*)(void*, StatusCallback, void*);
++    using ReleaseManager = void (*)(void*);
++    AcquireManager acquire_fn_{nullptr};
++    GetCurrentStatus get_status_fn_{nullptr};
++    RegisterListener register_fn_{nullptr};
++    UnregisterListener unregister_fn_{nullptr};
++    ReleaseManager release_fn_{nullptr};
++};
++
++void SetGovernorMode(GovernorMode mode);
++GovernorMode GetGovernorMode();
++Sampler& GlobalSampler();
++
++} // namespace EMAE::Thermal
+diff --git a/src/common/android/emae_governor.h b/src/common/android/emae_governor.h
+new file mode 100644
+index 0000000..0000002
+--- /dev/null
++++ b/src/common/android/emae_governor.h
+@@ -0,0 +1,69 @@
++// SPDX-FileCopyrightText: Copyright 2027 Eden Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++#include <chrono>
++#include <string>
++
++#include "common/android/emae_thermal.h"
++#include "common/android/x7pro_governor.h"
++
++namespace EMAE {
++
++enum class Profile : int { Throughput = 0, FrametimeLock = 1 };
++enum class Action : int { None = 0, ReduceResolution = 1, SuspendFG = 2, DownshiftProfile = 3 };
++
++struct Decision {
++    bool admit_fg{true};
++    Action action{Action::None};
++    Profile target_profile{Profile::Throughput};
++    float confidence{0.5f};
++    Thermal::GovernorMode mode{Thermal::GovernorMode::ThermalOnly};
++};
++
++class CausalGovernor {
++public:
++    explicit CausalGovernor(Thermal::GovernorMode mode);
++    Decision Decide(const Thermal::Sample& thermal, const X7Pro::Evidence& perf);
++    void RollbackIfDegraded(const X7Pro::Evidence& perf);
++    Thermal::GovernorMode Mode() const { return mode_; }
++    Profile CurrentProfile() const { return current_profile_; }
++    Action LastAction() const { return last_action_; }
++    std::string Diagnostics() const;
++
++private:
++    Decision DecideFull(const Thermal::Sample& thermal, const X7Pro::Evidence& perf);
++    Decision DecideDegraded(const Thermal::Sample& thermal, const X7Pro::Evidence& perf);
++    Decision DecideThermalOnly(const Thermal::Sample& thermal, const X7Pro::Evidence& perf);
++    Decision ConservativeDefault();
++
++    Thermal::GovernorMode mode_;
++    Profile current_profile_{Profile::Throughput};
++    Action last_action_{Action::None};
++    float baseline_p99_{0.0f};
++    std::chrono::steady_clock::time_point last_action_time_{};
++    std::chrono::steady_clock::time_point degradation_start_{};
++    std::chrono::steady_clock::time_point overheating_start_{};
++    bool waiting_for_baseline_{true};
++    int decisions_since_action_{0};
++};
++
++} // namespace EMAE
