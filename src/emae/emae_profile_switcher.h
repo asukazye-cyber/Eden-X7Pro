@@ -30,7 +30,7 @@ public:
 
     /// Called once per real frame from Composite().
     /// Updates internal state and potentially switches profile.
-    void Update(const X7Pro::Evidence& perf);
+    void Update(const Common::Android::X7Pro::Evidence& perf);
 
     /// Returns the current profile. The CausalGovernor uses this to adjust decisions.
     Profile Current() const { return current_; }
